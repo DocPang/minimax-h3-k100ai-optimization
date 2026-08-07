@@ -1,0 +1,36 @@
+# Extra packages missing from the tested SourceFind DTK 26.04 image.
+#
+# Install these with scripts/build_runtime_overlay.sh, which uses --no-deps.
+# Do NOT add torch / torchvision / torchaudio / triton / comfy-kitchen here.
+# The tested base image already provides the K100AI DTK Torch/Triton stack and
+# core ML dependencies such as numpy==1.25.0, transformers==5.5.0,
+# tokenizers==0.22.2, safetensors==0.7.0 and einops==0.8.2.
+
+# ComfyUI frontend / workflow packages pinned by official H3 target commit.
+comfyui-frontend-package==1.48.6
+comfyui-workflow-templates==0.11.31
+comfyui-workflow-templates-core==0.3.295
+comfyui-workflow-templates-json==0.1.30
+comfyui-workflow-templates-media-api==0.3.84
+comfyui-workflow-templates-media-video==0.3.101
+comfyui-workflow-templates-media-image==0.3.160
+comfyui-workflow-templates-media-other==0.3.229
+comfyui-workflow-templates-media-assets-01==0.1.19
+comfyui-embedded-docs==0.5.9
+
+# ComfyUI runtime extras not present in the tested DTK image.
+torchsde==0.2.6
+trampoline==0.1.2
+av==17.1.0
+comfy-aimdo==0.4.13
+simpleeval==1.0.7
+kornia==0.8.2
+kornia_rs==0.1.14
+spandrel==0.4.2
+PyOpenGL==3.1.10
+comfy-angle==0.1.0
+
+# Database support required by the official ComfyUI H3 target commit.
+alembic==1.19.0
+Mako==1.4.1
+tomli==2.4.1

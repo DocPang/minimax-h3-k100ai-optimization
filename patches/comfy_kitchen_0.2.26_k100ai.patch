@@ -1,0 +1,430 @@
+--- comfy_kitchen/backends/triton/quantization.py
++++ comfy_kitchen/backends/triton/quantization.py
+@@ -18,6 +18,7 @@
+ import triton
+ import triton.language as tl
+ from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
++from comfy_kitchen.backends.eager import quantization as _eager_quant
+ from comfy_kitchen.float_utils import (
+     F8_E4M3_MAX,
+     F8_E5M2_MAX,
+@@ -808,7 +809,7 @@
+         q_f = x / scale
+ 
+     # Round and Clamp
+-    q_i = tl.clamp(libdevice.rint(q_f.to(tl.float32)), -128.0, 127.0).to(tl.int32)
++    q_i = tl.clamp(libdevice.nearbyint(q_f.to(tl.float32)), -128.0, 127.0).to(tl.int32)
+ 
+     # 4. Store
+     tl.store(y_row_ptr + offsets, q_i.to(tl.int8), mask=mask)
+@@ -939,17 +940,9 @@
+     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
+     tl.store(c_ptrs, c, mask=c_mask)
+ 
+-@triton.autotune(
+-    configs=[
+-        triton.Config({'block_m': 128, 'block_n': 256, 'block_k': 64, 'group_size_m': 8}, num_stages=3, num_warps=8),
+-        triton.Config({'block_m': 64,  'block_n': 256, 'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
+-        triton.Config({'block_m': 128, 'block_n': 128, 'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
+-        triton.Config({'block_m': 128, 'block_n': 64,  'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
+-        triton.Config({'block_m': 64,  'block_n': 128, 'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
+-        triton.Config({'block_m': 128, 'block_n': 32,  'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
+-    ],
+-    key=['m', 'n', 'k'],
+-)
++# gfx928/K100AI tuned fixed configuration for H3's per-channel INT8 linears.
++# Actual H3 shapes (M=8175, K in 5376/7168/14336) were 19-31% faster
++# with BK=64 than the upstream autotuner winner, while avoiding six-way cold tuning.
+ @triton.jit
+ def _int8_matmul_dequant_per_row_kernel(
+     # Pointers
+@@ -1016,6 +1009,260 @@
+     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
+     tl.store(c_ptrs, c, mask=c_mask)
+ 
++
++@triton.jit
++def _k100ai_swiglu_bf16_kernel(
++    x_ptr, out_ptr,
++    total,
++    half_k: tl.constexpr,
++    row_k: tl.constexpr,
++    block: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    offs = pid * block + tl.arange(0, block)
++    mask = offs < total
++    row = offs // half_k
++    col = offs - row * half_k
++    gate = tl.load(x_ptr + row * row_k + col, mask=mask, other=0.0)
++    up = tl.load(x_ptr + row * row_k + half_k + col, mask=mask, other=0.0)
++    silu = (gate.to(tl.float32) * tl.sigmoid(gate.to(tl.float32))).to(tl.bfloat16)
++    out = (silu * up).to(tl.bfloat16)
++    tl.store(out_ptr + offs, out, mask=mask)
++
++
++def _k100ai_apply_input_act(x: torch.Tensor, input_act: str | None):
++    if input_act != "swiglu" or x.dtype != torch.bfloat16:
++        return _apply_input_act(x, input_act)
++    if x.shape[-1] % 2:
++        return _apply_input_act(x, input_act)
++    orig_shape = x.shape
++    row_k = orig_shape[-1]
++    half_k = row_k // 2
++    x2d = x.reshape(-1, row_k).contiguous()
++    out = torch.empty((x2d.shape[0], half_k), device=x.device, dtype=x.dtype)
++    total = out.numel()
++    block = 1024
++    _k100ai_swiglu_bf16_kernel[(triton.cdiv(total, block),)](
++        x2d, out, total,
++        half_k=half_k, row_k=row_k, block=block,
++        num_warps=8,
++    )
++    return out.reshape(*orig_shape[:-1], half_k)
++
++
++@triton.jit
++def _k100ai_maxabs_bf16_kernel(
++    x_ptr, max_ptr,
++    cols: tl.constexpr,
++    block: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, block)
++    x = tl.load(x_ptr + row * cols + offs, mask=offs < cols, other=0.0)
++    max_value = tl.max(tl.abs(x), axis=0).to(tl.bfloat16)
++    tl.store(max_ptr + row, max_value)
++
++
++@triton.jit
++def _k100ai_quant_from_scale_bf16_kernel(
++    x_ptr, q_ptr, scale_ptr,
++    cols: tl.constexpr,
++    block: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, block)
++    mask = offs < cols
++    x = tl.load(x_ptr + row * cols + offs, mask=mask, other=0.0)
++    scale_math = tl.load(scale_ptr + row).to(tl.bfloat16)
++    q_float = (x / scale_math).to(tl.bfloat16)
++    q_int = tl.clamp(libdevice.nearbyint(q_float.to(tl.float32)), -128.0, 127.0).to(tl.int8)
++    tl.store(q_ptr + row * cols + offs, q_int, mask=mask)
++
++
++def _k100ai_exact_quantize_int8_rowwise(x: torch.Tensor):
++    """Bit-exact BF16 rowwise quantization with two fast Triton scans."""
++    if x.dtype != torch.bfloat16 or x.dim() != 2:
++        return _eager_quant.quantize_int8_rowwise(x)
++    rows, cols = x.shape
++    block = triton.next_power_of_2(cols)
++    if block > 65536:
++        return _eager_quant.quantize_int8_rowwise(x)
++    row_max = torch.empty((rows, 1), device=x.device, dtype=torch.bfloat16)
++    qdata = torch.empty_like(x, dtype=torch.int8)
++    _k100ai_maxabs_bf16_kernel[(rows,)](
++        x, row_max, cols=cols, block=block, num_warps=8
++    )
++    # Keep this exact PyTorch FP32 operation order. Folding it into Triton lets
++    # the compiler replace division by reciprocal multiplication, changing the
++    # final scale by one ULP on a small fraction of rows.
++    scale = (row_max.float() / 127.0).clamp(min=1e-30)
++    _k100ai_quant_from_scale_bf16_kernel[(rows,)](
++        x, qdata, scale, cols=cols, block=block, num_warps=8
++    )
++    return qdata, scale
++
++
++@triton.jit
++def _k100ai_aiter_a8w8_kernel(
++    a_ptr, b_ptr, c_ptr,
++    a_scale_ptr, b_scale_ptr, bias_ptr,
++    M, N, K,
++    stride_am, stride_ak,
++    stride_bk, stride_bn,
++    stride_cm, stride_cn,
++    HAS_BIAS: tl.constexpr,
++    BLOCK_SIZE_M: tl.constexpr,
++    BLOCK_SIZE_N: tl.constexpr,
++    BLOCK_SIZE_K: tl.constexpr,
++    GROUP_SIZE_M: tl.constexpr,
++    EVEN_K: tl.constexpr,
++    GRID_MN: tl.constexpr,
++):
++    """AITER-derived gfx928 W8A8 GEMM with XCD-aware PID remapping.
++
++    Input A is [M,K] int8, B is a transposed view of [N,K] int8, scales are
++    per-row/per-output-channel. The BF16 result was bit-identical to the strict
++    torch._int_mm + FP32 scale reference on all four H3 production shapes.
++    """
++    NUM_XCDS: tl.constexpr = 8
++    pid = tl.program_id(axis=0)
++    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
++    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
++
++    pids_per_xcd = (GRID_MN + NUM_XCDS - 1) // NUM_XCDS
++    tall_xcds = GRID_MN % NUM_XCDS
++    tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds
++    xcd = pid % NUM_XCDS
++    local_pid = pid // NUM_XCDS
++    if xcd < tall_xcds:
++        pid = xcd * pids_per_xcd + local_pid
++    else:
++        pid = tall_xcds * pids_per_xcd + (xcd - tall_xcds) * (pids_per_xcd - 1) + local_pid
++
++    if GROUP_SIZE_M == 1:
++        pid_m = pid // num_pid_n
++        pid_n = pid % num_pid_n
++    else:
++        num_pid_in_group = GROUP_SIZE_M * num_pid_n
++        group_id = pid // num_pid_in_group
++        first_pid_m = group_id * GROUP_SIZE_M
++        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
++        pid_m = first_pid_m + (pid % group_size_m)
++        pid_n = (pid % num_pid_in_group) // group_size_m
++
++    offs_k = tl.arange(0, BLOCK_SIZE_K)
++    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
++    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
++    a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
++    b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
++
++    offs_a_scale = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M) % M
++    offs_b_scale = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N) % N
++    a_scale = tl.load(a_scale_ptr + offs_a_scale)
++    b_scale = tl.load(b_scale_ptr + offs_b_scale)
++
++    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
++    for kk in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
++        if EVEN_K:
++            a = tl.load(a_ptrs)
++            b = tl.load(b_ptrs)
++        else:
++            a = tl.load(a_ptrs, mask=offs_k[None, :] < K - kk * BLOCK_SIZE_K, other=0)
++            b = tl.load(b_ptrs, mask=offs_k[:, None] < K - kk * BLOCK_SIZE_K, other=0)
++        accumulator += tl.dot(a, b, input_precision='ieee')
++        a_ptrs += BLOCK_SIZE_K * stride_ak
++        b_ptrs += BLOCK_SIZE_K * stride_bk
++
++    accumulator *= a_scale[:, None] * b_scale[None, :]
++    if HAS_BIAS:
++        bias = tl.load(bias_ptr + offs_bn)
++        accumulator += bias[None, :]
++
++    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
++    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
++    c_ptrs = c_ptr + offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn
++    mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
++    tl.store(c_ptrs, accumulator, mask=mask)
++
++
++def _k100ai_aiter_config(m: int, k: int, n: int):
++    # Tuned on K100AI/gfx928 with H3's real packed sequence sizes. Dispatch is
++    # M-aware: at 768x432 (M≈12500), only QKV remained faster; the other three
++    # shapes retain exact-v2. At 608x352 (M≈8175), all four selected shapes win.
++    qkv_cfg = dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=256,
++                   GROUP_SIZE_M=4, num_warps=4, num_stages=2,
++                   waves_per_eu=2, matrix_instr_nonkdim=16, kpack=2)
++    if m >= 10000:
++        return qkv_cfg if (k == 5376 and n == 21504) else None
++    if k == 5376 and n in (21504, 28672):
++        return qkv_cfg
++    if k in (7168, 14336) and n == 5376:
++        return dict(BLOCK_SIZE_M=256, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
++                    GROUP_SIZE_M=8, num_warps=8, num_stages=2,
++                    waves_per_eu=2, matrix_instr_nonkdim=16, kpack=2)
++    return None
++
++
++def _k100ai_aiter_linear(x8, weight, x_scale, weight_scale, out_dtype, bias, config):
++    m, k = x8.shape
++    n = weight.shape[0]
++    out = torch.empty((m, n), device=x8.device, dtype=out_dtype)
++    grid_mn = triton.cdiv(m, config['BLOCK_SIZE_M']) * triton.cdiv(n, config['BLOCK_SIZE_N'])
++    _k100ai_aiter_a8w8_kernel[(grid_mn,)](
++        x8, weight, out,
++        x_scale.reshape(-1).contiguous(), weight_scale.reshape(-1).contiguous(),
++        bias if bias is not None else x8,
++        M=m, N=n, K=k,
++        stride_am=x8.stride(0), stride_ak=x8.stride(1),
++        # Treat contiguous [N,K] weight as a zero-copy [K,N] transposed view.
++        stride_bk=weight.stride(1), stride_bn=weight.stride(0),
++        stride_cm=out.stride(0), stride_cn=out.stride(1),
++        HAS_BIAS=bias is not None,
++        EVEN_K=(k % config['BLOCK_SIZE_K'] == 0),
++        GRID_MN=grid_mn,
++        **config,
++    )
++    return out
++
++@triton.jit
++def _int8_matmul_i32_kernel(
++    a_ptr, b_ptr, c_ptr,
++    m, n, k,
++    stride_am, stride_ak,
++    stride_bk, stride_bn,
++    stride_cm, stride_cn,
++    block_m: tl.constexpr, block_n: tl.constexpr, block_k: tl.constexpr,
++    group_size_m: tl.constexpr,
++):
++    """Exact INT8 x INT8 -> INT32 GEMM; scaling is deliberately outside."""
++    pid = tl.program_id(axis=0)
++    num_pid_m = tl.cdiv(m, block_m)
++    num_pid_n = tl.cdiv(n, block_n)
++    num_pid_in_group = group_size_m * num_pid_n
++    group_id = pid // num_pid_in_group
++    first_pid_m = group_id * group_size_m
++    actual_group_size_m = min(num_pid_m - first_pid_m, group_size_m)
++    pid_m = first_pid_m + (pid % actual_group_size_m)
++    pid_n = (pid % num_pid_in_group) // actual_group_size_m
++
++    offs_am = (pid_m * block_m + tl.arange(0, block_m)) % m
++    offs_bn = (pid_n * block_n + tl.arange(0, block_n)) % n
++    offs_k = tl.arange(0, block_k)
++    a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
++    b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
++    accumulator = tl.zeros((block_m, block_n), dtype=tl.int32)
++    for k_idx in range(0, tl.cdiv(k, block_k)):
++        a = tl.load(a_ptrs, mask=offs_k[None, :] < k - k_idx * block_k, other=0)
++        b = tl.load(b_ptrs, mask=offs_k[:, None] < k - k_idx * block_k, other=0)
++        accumulator += tl.dot(a, b)
++        a_ptrs += block_k * stride_ak
++        b_ptrs += block_k * stride_bk
++
++    c_ptrs = c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn
++    c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
++    tl.store(c_ptrs, accumulator, mask=c_mask)
++
++
+ def int8_linear(
+     x: torch.Tensor,
+     weight: torch.Tensor,
+@@ -1026,81 +1273,64 @@
+     convrot_groupsize: int = 256,
+     input_act: str | None = None,
+ ) -> torch.Tensor:
+-    """INT8 linear layer using fused Triton kernel.
+-
+-    Quantizes x dynamically per-row, uses tensorwise or per-channel weight scale.
++    """K100AI exact path: Triton integer GEMM + eager-compatible quantize/scaling.
+ 
+-    Args:
+-        x: Input tensor [..., K].
+-        weight: INT8 weight tensor [N, K].
+-        weight_scale: Weight scale.
+-        bias: Optional bias [N].
+-        out_dtype: Output dtype.
+-        convrot: If True, apply online activation rotation.
+-        convrot_groupsize: Group size for Hadamard rotation.
+-
+-    Returns:
+-        Result tensor [..., N].
++    The integer accumulator is bit-identical to torch._int_mm. Keeping rowwise
++    quantization and the FP32 scale/chunk order identical to the eager backend
++    prevents diffusion trajectory drift while retaining the faster BK64 GEMM.
+     """
+-    x = _apply_input_act(x, input_act)
+-    orig_shape = x.shape
+-    x_2d = x.reshape(-1, x.shape[-1])
+-
+-    m, k = x_2d.shape
+-    n = weight.shape[0]
++    x = _k100ai_apply_input_act(x, input_act)
++    if x.shape[-1] != weight.shape[-1]:
++        raise ValueError(
++            f"Input and weight inner dimensions must match, got {x.shape[-1]} and {weight.shape[-1]}"
++        )
++    weight = weight.to(device=x.device).contiguous()
++    weight_scale = weight_scale.to(device=x.device, dtype=torch.float32).reshape(-1)
++    if weight_scale.numel() not in (1, weight.shape[0]):
++        raise ValueError(
++            f"INT8 weight scale must be scalar or per-output-channel, got {tuple(weight_scale.shape)} "
++            f"for weight shape {tuple(weight.shape)}"
++        )
+ 
+-    # Quantize input per-row using fused or normal quantization kernel
+     if convrot:
++        if x.shape[-1] % convrot_groupsize != 0:
++            raise ValueError(
++                f"ConvRot group size {convrot_groupsize} does not divide input features {x.shape[-1]}"
++            )
+         h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x.dtype)
+-        x_rotated = _rotate_activation(x_2d, h, convrot_groupsize)
+-        x_int8, x_scale = triton_quantize_rowwise(x_rotated)
+-    else:
+-        x_int8, x_scale = triton_quantize_rowwise(x_2d)
++        x = _rotate_activation(x, h, convrot_groupsize)
+ 
+-    output = torch.empty((m, n), device=x.device, dtype=out_dtype)
++    orig_shape = x.shape
++    x_2d = x.reshape(-1, x.shape[-1])
+ 
+-    is_per_channel = False
+-    if not isinstance(weight_scale, torch.Tensor):
+-        weight_scale = torch.tensor([weight_scale], device=x.device, dtype=torch.float32)
+-    elif weight_scale.numel() == 1:
+-        weight_scale = weight_scale.reshape(1)
++    # Exact eager rowwise scale and rounding. This is not the bottleneck.
++    x_8, x_scale = _k100ai_exact_quantize_int8_rowwise(x_2d)
++    m, k = x_8.shape
++    n = weight.shape[0]
++    aiter_config = _k100ai_aiter_config(m, k, n)
++    if aiter_config is not None and weight_scale.numel() == n:
++        result_out = _k100ai_aiter_linear(
++            x_8, weight, x_scale, weight_scale, out_dtype, bias, aiter_config
++        )
+     else:
+-        is_per_channel = True
+-        weight_scale = weight_scale.reshape(n).contiguous()
++        result = torch.empty((m, n), device=x.device, dtype=torch.int32)
+ 
+-    has_bias = bias is not None
+-    bias_ptr = bias if has_bias else x
++        def grid(meta):
++            return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
+ 
+-    def grid(meta):
+-        return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
+-
+-    if is_per_channel:
+-        _int8_matmul_dequant_per_row_kernel[grid](
+-            a_ptr=x_int8,
+-            b_ptr=weight,
+-            c_ptr=output,
+-            a_scale_ptr=x_scale,
+-            b_scale_ptr=weight_scale,
+-            bias_ptr=bias_ptr,
+-            m=m, n=n, k=k,
+-            stride_am=x_int8.stride(0), stride_ak=x_int8.stride(1),
+-            stride_bk=weight.stride(1), stride_bn=weight.stride(0),
+-            stride_cm=output.stride(0), stride_cn=output.stride(1),
+-            has_bias=has_bias
+-        )
+-    else:
+-        _int8_matmul_dequant_kernel[grid](
+-            a_ptr=x_int8,
+-            b_ptr=weight,
+-            c_ptr=output,
+-            a_scale_ptr=x_scale,
+-            b_scale_ptr=weight_scale,
+-            bias_ptr=bias_ptr,
++        _int8_matmul_i32_kernel[grid](
++            x_8, weight, result,
+             m=m, n=n, k=k,
+-            stride_am=x_int8.stride(0), stride_ak=x_int8.stride(1),
++            stride_am=x_8.stride(0), stride_ak=x_8.stride(1),
+             stride_bk=weight.stride(1), stride_bn=weight.stride(0),
+-            stride_cm=output.stride(0), stride_cn=output.stride(1),
+-            has_bias=has_bias
++            stride_cm=result.stride(0), stride_cn=result.stride(1),
++            block_m=128, block_n=128, block_k=64, group_size_m=8,
++            num_warps=4, num_stages=3,
+         )
+ 
+-    return output.reshape(*orig_shape[:-1], n)
++        weight_scale = weight_scale.reshape(1, -1)
++        chunk_scales = x_scale.to(device=result.device, dtype=torch.float32) * weight_scale
++        result_out = (result.float() * chunk_scales).to(out_dtype)
++        if bias is not None:
++            result_out = result_out + bias.to(device=result_out.device, dtype=result_out.dtype).reshape(1, -1)
++    return result_out.reshape(*orig_shape[:-1], weight.shape[0])
