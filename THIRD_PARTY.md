@@ -12,7 +12,7 @@ The INT8 ConvRot checkpoint and Qwen3-VL text encoder used by the published K100
 
 https://www.modelscope.cn/models/Abiray/Minimax-H3-nvfp4-INT4-INT8-Convrot
 
-Model weights and associated assets are not redistributed here and remain subject to the terms published by their respective upstream distributors. This repository's GPL-3.0 license does not replace or override those terms.
+Model weights and associated assets are not redistributed here and remain subject to the terms published by their respective upstream distributors. The repository licenses described in LICENSE_SCOPE.md do not replace or override those terms.
 
 ## ComfyUI
 

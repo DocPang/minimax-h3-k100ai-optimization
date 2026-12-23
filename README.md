@@ -1,5 +1,8 @@
 # MiniMax H3 optimization for Hygon K100AI
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE_SCOPE.md)
+
+
 [**中文**](#zh-cn) · [**English**](#english)
 
 > MiniMax H3 INT8 ConvRot inference optimization, exact-kernel patches, dual-GPU QKV/Attention parallelism, and reproducible benchmarks for **Hygon K100AI / gfx928**.
@@ -362,7 +365,7 @@ scripts/compare_media_outputs.py
 
 ## 8. License
 
-本仓库优化/patch 代码采用 GPL-3.0。模型、ComfyUI、comfy-kitchen、AITER、DTK/SourceFind 等第三方组件遵循各自许可证和条款。见 [`THIRD_PARTY.md`](THIRD_PARTY.md)。
+独立原创文档、基准报告等可重新许可的内容采用 [MITNC-1.0](LICENSE)。优化/patch 代码继续采用 GPL-3.0，第三方组件保留各自许可；见 [LICENSE_SCOPE.md](LICENSE_SCOPE.md) 和 [`THIRD_PARTY.md`](THIRD_PARTY.md)。
 
 ---
 
@@ -602,4 +605,4 @@ docs/           full benchmark history, optimization history, reproduction and v
 
 ## 8. License
 
-Repository optimization/patch code is GPL-3.0. Third-party components remain under their own licenses and terms; see [`THIRD_PARTY.md`](THIRD_PARTY.md).
+Eligible independently authored documentation and benchmark reports are licensed under [MITNC-1.0](LICENSE). Optimization/patch code remains GPL-3.0. Third-party components retain their own terms; see [LICENSE_SCOPE.md](LICENSE_SCOPE.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md).
